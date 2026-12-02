@@ -1,0 +1,32 @@
+name: build-gatespoof
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile arm64 dylib
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=14.0 \
+            -O2 -Wall -Wextra \
+            -dynamiclib \
+            -Wl,-undefined,dynamic_lookup \
+            -Wl,-install_name,@executable_path/Frameworks/bypass.dylib \
+            -o bypass.dylib GateSpoof.c
+          file bypass.dylib
+
+      - name: Ad-hoc sign
+        run: codesign --force --sign - bypass.dylib || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bypass-dylib
+          path: bypass.dylib
