@@ -5,9 +5,13 @@
 //          -Wl,-install_name,@executable_path/Frameworks/bypass.dylib \
 //          -o bypass.dylib GateSpoof.c
 //
-// v4 — adds a self-report file so the result is provable on the device:
+// v4 — self-report file so the result is provable on the device:
 //   Files → On My iPhone → RYUMA EXTERNAL → gatespoof-log.txt
-// The file lists every hook, whether it was found, and what each returns.
+//   The file lists every hook, whether it was found, and what each returns.
+// v5 — forced Foundation/UIKit load before hook lookup (dylib init runs
+//      earlier than the app's frameworks). Crashed: passed a C string to
+//      -stringByAppendingPathComponent:, PAC fault inside objc_msgSend.
+// v6 — that call now builds an NSString first. Report file writes cleanly.
 //
 // History:
 //   v1  dlsym(RTLD_NEXT) inside the sysctlbyname interpose -> recursion inside
@@ -84,8 +88,16 @@ static void write_report_file(void) {
     if (!dirs) return;
     id docs = ((id (*)(id, SEL))objc_msgSend)(dirs, sel_registerName("firstObject"));
     if (!docs) return;
-    id path = ((id (*)(id, SEL, const char *))objc_msgSend)(
-        docs, sel_registerName("stringByAppendingPathComponent:"), "gatespoof-log.txt");
+
+    // The selector takes an NSString, not a C string. Passing const char *
+    // here is what crashed v5 with a PAC fault inside objc_msgSend.
+    id suffix = ((id (*)(id, SEL, const char *))objc_msgSend)(
+        (id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"),
+        "gatespoof-log.txt");
+    if (!suffix) return;
+
+    id path = ((id (*)(id, SEL, id))objc_msgSend)(
+        docs, sel_registerName("stringByAppendingPathComponent:"), suffix);
     if (!path) return;
     id text = ((id (*)(id, SEL, const char *))objc_msgSend)(
         (id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), g_report);
@@ -179,7 +191,7 @@ static void hook(Class cls, const char *clsname, const char *sel, void *imp) {
 }
 
 __attribute__((constructor)) static void gate_init(void) {
-    report("gatespoof v5\n");
+    report("gatespoof v6\n");
     report("reporting iOS %s / %s\n\n", kFakeVersion, kFakeBuild);
 
     // A dylib's initializers run before the app's own frameworks are pulled in,
