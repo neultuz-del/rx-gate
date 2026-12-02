@@ -1,21 +1,23 @@
 // GateSpoof.c — runtime OS-version spoof for RYUMA EXTERNAL / ASSTAXIT
-// Build:  xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 \
-//           -O2 -dynamiclib -Wl,-undefined,dynamic_lookup \
-//           -Wl,-install_name,@executable_path/Frameworks/bypass.dylib \
-//           -o bypass.dylib GateSpoof.c
 //
-// What it does: the app reads the running iOS build (kern.osversion) and the
-// OS version, compares them against a compiled-in table, and refuses to start
-// the kernel exploit when the build is not listed. This dylib answers those
-// queries with iOS 26.6.1 / build 23G83 so the policy check passes.
+// Build: xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 \
+//          -O2 -dynamiclib -Wl,-undefined,dynamic_lookup \
+//          -Wl,-install_name,@executable_path/Frameworks/bypass.dylib \
+//          -o bypass.dylib GateSpoof.c
 //
-// It changes nothing about the kernel exploit itself. If the exploit still
-// fails afterwards, the log will say where.
+// v2 — no dlsym in the sysctlbyname path. The previous build interposed
+// sysctlbyname and then resolved the original with dlsym(RTLD_NEXT), which
+// runs before libSystem finishes initialising and recurses straight back into
+// the interpose. Result: 8badf00d watchdog kill on launch.
+//
+// The forward path now goes sysctlnametomib + sysctl, which are plain syscall
+// wrappers and are not interposed, so there is nothing to recurse into. A
+// readiness flag keeps the spoof disabled during early dyld/libSystem init.
 
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
-#include <dlfcn.h>
+#include <sys/types.h>
 
 typedef unsigned long NSUInteger;
 typedef signed char BOOL;
@@ -29,10 +31,12 @@ extern SEL sel_registerName(const char *name);
 extern Method class_getInstanceMethod(Class cls, SEL name);
 extern void *method_setImplementation(Method m, void *imp);
 extern id objc_msgSend(id self, SEL op, ...);
-extern int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 
-// The tuple the app treats as supported.
-static const char *kFakeBuild = "23G83";      // 26.6.1 device build
+extern int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+extern int sysctlnametomib(const char *name, int *mibp, size_t *sizep);
+extern int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+
+static const char *kFakeBuild = "23G83";   // 26.6.1 device build
 static const char *kFakeVersion = "26.6.1";
 
 typedef struct {
@@ -43,10 +47,47 @@ typedef struct {
 
 static const OSVersion kFakeOS = {26, 6, 1};
 
+// Set once our constructor has run. Anything earlier forwards untouched.
+static volatile int g_ready = 0;
+
 static void logline(const char *msg) {
     fprintf(stderr, "[gatespoof] %s\n", msg);
     fflush(stderr);
 }
+
+// ---- sysctlbyname --------------------------------------------------------
+
+static int forward_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                void *newp, size_t newlen) {
+    if (!name) return -1;
+    int mib[16];
+    size_t miblen = sizeof(mib) / sizeof(mib[0]);
+    if (sysctlnametomib(name, mib, &miblen) != 0) return -1;
+    return sysctl(mib, (u_int)miblen, oldp, oldlenp, newp, newlen);
+}
+
+static int fake_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                             void *newp, size_t newlen) {
+    if (g_ready && name && strcmp(name, "kern.osversion") == 0 && oldp && oldlenp) {
+        size_t need = strlen(kFakeBuild) + 1;
+        if (*oldlenp < need) return -1;
+        memcpy(oldp, kFakeBuild, need);
+        *oldlenp = need;
+        return 0;
+    }
+    return forward_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+}
+
+#define DYLD_INTERPOSE(_replacement, _replacee)                                 \
+    __attribute__((used)) static struct {                                       \
+        const void *replacement;                                                \
+        const void *replacee;                                                   \
+    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
+        (const void *)(unsigned long)&_replacement,                             \
+        (const void *)(unsigned long)&_replacee                                 \
+    };
+
+DYLD_INTERPOSE(fake_sysctlbyname, sysctlbyname)
 
 // ---- NSProcessInfo -------------------------------------------------------
 
@@ -64,59 +105,33 @@ static BOOL sp_isAtLeast(id self, SEL _cmd, OSVersion want) {
     return want.patchVersion <= kFakeOS.patchVersion;
 }
 
-static id sp_versionString(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
+static id make_string(const char *utf8) {
     return ((id (*)(id, SEL, const char *))objc_msgSend)(
         (id)objc_getClass("NSString"),
-        sel_registerName("stringWithUTF8String:"), kFakeVersion);
+        sel_registerName("stringWithUTF8String:"), utf8);
+}
+
+static id sp_versionString(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return make_string(kFakeVersion);
 }
 
 // ---- UIDevice ------------------------------------------------------------
 
 static id ud_systemVersion(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    return ((id (*)(id, SEL, const char *))objc_msgSend)(
-        (id)objc_getClass("NSString"),
-        sel_registerName("stringWithUTF8String:"), kFakeVersion);
+    return make_string(kFakeVersion);
 }
-
-// ---- sysctlbyname --------------------------------------------------------
-
-static int (*real_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
-
-static int fake_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
-                             void *newp, size_t newlen) {
-    if (name && strcmp(name, "kern.osversion") == 0 && oldp && oldlenp) {
-        size_t need = strlen(kFakeBuild) + 1;
-        if (*oldlenp < need) return -1;
-        memcpy(oldp, kFakeBuild, need);
-        *oldlenp = need;
-        return 0;
-    }
-    if (!real_sysctlbyname)
-        real_sysctlbyname = (int (*)(const char *, void *, size_t *, void *, size_t))
-            dlsym((void *)-2, "sysctlbyname"); // RTLD_NEXT
-    if (!real_sysctlbyname) return -1;
-    return real_sysctlbyname(name, oldp, oldlenp, newp, newlen);
-}
-
-#define DYLD_INTERPOSE(_replacement, _replacee)                                 \
-    __attribute__((used)) static struct {                                       \
-        const void *replacement;                                                \
-        const void *replacee;                                                   \
-    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
-        (const void *)(unsigned long)&_replacement,                             \
-        (const void *)(unsigned long)&_replacee                                 \
-    };
-
-DYLD_INTERPOSE(fake_sysctlbyname, sysctlbyname)
 
 // ---- wiring --------------------------------------------------------------
 
 static void hook(Class cls, const char *sel, void *imp, const char *label) {
     if (!cls) { logline("class missing"); return; }
     Method m = class_getInstanceMethod(cls, sel_registerName(sel));
-    if (!m) { fprintf(stderr, "[gatespoof] missing -%s\n", sel); return; }
+    if (!m) {
+        fprintf(stderr, "[gatespoof] missing -%s\n", sel);
+        return;
+    }
     method_setImplementation(m, imp);
     fprintf(stderr, "[gatespoof] hooked %s\n", label);
 }
@@ -133,5 +148,6 @@ __attribute__((constructor)) static void gate_init(void) {
     hook(objc_getClass("UIDevice"), "systemVersion",
          (void *)ud_systemVersion, "UIDevice.systemVersion");
 
+    g_ready = 1;
     logline("reporting iOS 26.6.1 / 23G83");
 }
