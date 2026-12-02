@@ -68,12 +68,18 @@ static int forward_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
 
 static int fake_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
                              void *newp, size_t newlen) {
-    if (g_ready && name && strcmp(name, "kern.osversion") == 0 && oldp && oldlenp) {
-        size_t need = strlen(kFakeBuild) + 1;
-        if (*oldlenp < need) return -1;
-        memcpy(oldp, kFakeBuild, need);
-        *oldlenp = need;
-        return 0;
+    if (g_ready && name && oldp && oldlenp) {
+        const char *sub = NULL;
+        if (strcmp(name, "kern.osversion") == 0)        sub = kFakeBuild;   // 23G83
+        else if (strcmp(name, "kern.osproductversion") == 0) sub = kFakeVersion; // 26.6.1
+
+        if (sub) {
+            size_t need = strlen(sub) + 1;
+            if (*oldlenp < need) return -1;
+            memcpy(oldp, sub, need);
+            *oldlenp = need;
+            return 0;
+        }
     }
     return forward_sysctlbyname(name, oldp, oldlenp, newp, newlen);
 }
